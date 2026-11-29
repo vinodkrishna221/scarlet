@@ -21,12 +21,13 @@ import {
   type TaskEvent,
   modelDisplayName,
 } from "@scarlet/shared";
-import { timelineDuration, type MediaClip, type TimeRange } from "@scarlet/timeline";
+import { formatTimecode, timelineDuration, type MediaClip, type TimeRange } from "@scarlet/timeline";
 import { addedAfterRequest, colorEvidence, pct1 } from "./analysis.js";
 import { createAudioOption, percentBox } from "./mcp-schema.js";
 import type { MediaSession } from "./media-session.js";
 import { eachRecording, RecordingList, recordingsAsked, requireMediaAsset, type SessionErrorHelpers } from "./media-state.js";
 import { PictureBatches, type PictureRequest, type PreparedPictures } from "./picture-batches.js";
+import { describePictureMarks } from "./prompt.js";
 import type { RecordingAreas } from "./show-area.js";
 import { json, notePreparing, text, type ToolRegistrar, type ToolResult } from "./tool-result.js";
 
@@ -82,7 +83,7 @@ export async function deliverWav(
 
 export function registerInspectionTools(deps: InspectionToolsDeps) {
   const { tool, client, projectId, taskId, task, caps, fetchImpl, session, errors, scanScopes, waitLeft, readPassage, postEvent, writeArtifact, listener } = deps;
-  const { getProject, getHeader, nextBaseAsk, moveBase, baseTimeline, transcriptWords } = session;
+  const { getProject, getHeader, getEditorMarks, getEditorMarkedFrameImage, nextBaseAsk, moveBase, baseTimeline, transcriptWords } = session;
   const { withoutOnce } = errors;
   const listen = listening(caps, !!writeArtifact);
   const defaultAudio = listen?.by === "file";
@@ -112,7 +113,10 @@ export function registerInspectionTools(deps: InspectionToolsDeps) {
     {},
     async () => {
       const asked = nextBaseAsk();
-      const detail = await client.workspace(projectId);
+      const [detail, editorMarks] = await Promise.all([
+        client.workspace(projectId),
+        getEditorMarks(),
+      ]);
       const media = detail.project.media.map((m) => ({
         id: m.id, name: m.name, kind: m.kind, duration: m.duration, fps: m.fps, width: m.width, height: m.height,
         hasAudio: m.hasAudio, hasTranscript: Boolean(m.transcriptId), ...(m.provenance && { provenance: m.provenance }), ...(m.graphic && { graphic: m.graphic }),
@@ -121,7 +125,14 @@ export function registerInspectionTools(deps: InspectionToolsDeps) {
       }));
       const tl = detail.timeline;
       moveBase(tl, asked);
-      return json({
+
+      const projectFps = detail.project.settings?.fps || 30;
+      const fpsFor = (mediaId?: string) => (mediaId ? detail.project.media.find(m => m.id === mediaId)?.fps : undefined) || projectFps;
+      const mf = editorMarks?.markedFrame;
+      const pos = editorMarks?.position;
+      const range = editorMarks?.selectedRange;
+
+      const payload = {
         id: detail.project.id,
         name: detail.project.name,
         branch: detail.project.branch ?? "main",
@@ -132,7 +143,48 @@ export function registerInspectionTools(deps: InspectionToolsDeps) {
         media,
         ...(media.some(m => m.addedAfterThisRequest) && { addedLater: "The editor added the files marked addedAfterThisRequest after sending this request. They aren't part of it unless the editor's words name them." }),
         tracks: tl ? tl.tracks.map((t) => ({ id: t.id, kind: t.kind, name: t.name, clips: t.clips.length, muted: t.muted, hidden: t.hidden })) : [],
-      });
+        ...(mf?.marks?.length && {
+          markedFrame: {
+            time: mf.time,
+            timecode: formatTimecode(mf.time, fpsFor(mf.mediaId)),
+            ...(mf.version !== undefined && { version: mf.version }),
+            ...(mf.mediaId !== undefined && { mediaId: mf.mediaId }),
+            marks: mf.marks,
+            summary: describePictureMarks(mf, fpsFor(mf.mediaId)),
+          },
+        }),
+        ...(pos && {
+          editorPosition: {
+            time: pos.time,
+            timecode: formatTimecode(pos.time, fpsFor(pos.mediaId)),
+            ...(pos.version !== undefined && { version: pos.version }),
+            ...(pos.mediaId !== undefined && { mediaId: pos.mediaId }),
+          },
+        }),
+        ...(range && {
+          selectedRange: {
+            start: range.start,
+            end: range.end,
+            startTimecode: formatTimecode(range.start, fpsFor(range.mediaId)),
+            endTimecode: formatTimecode(range.end, fpsFor(range.mediaId)),
+            ...(range.version !== undefined && { version: range.version }),
+            ...(range.mediaId !== undefined && { mediaId: range.mediaId }),
+          },
+        }),
+      };
+
+      if (mf?.marks?.length && caps.images) {
+        const image = await getEditorMarkedFrameImage();
+        if (image) {
+          return {
+            content: [
+              { type: "text", text: JSON.stringify(payload) },
+              { type: "image", mimeType: image.mimeType, data: Buffer.from(image.data).toString("base64") },
+            ],
+          };
+        }
+      }
+      return json(payload);
     },
   );
 

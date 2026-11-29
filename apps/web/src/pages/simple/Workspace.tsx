@@ -31,6 +31,7 @@ import { ExportSheet } from "../../components/review/ExportVideo";
 import { useThreadTimeline } from "../../components/review/useThreadTimeline";
 import { Loading } from "../../components/ui/primitives";
 import { api, errorMessage } from "../../lib/client";
+import { setEditorMarksTarget, startEditorMarksSync } from "../../lib/syncEditorMarks";
 import { appLog } from "../../lib/appLog";
 import { clock as clockLabel, lengthLabel, parseTimestamp, plural, preciseRange, distinctClock } from "../../lib/format";
 import { editPlaybackRange } from "../../lib/editPlaybackRange";
@@ -1712,9 +1713,14 @@ export function Workspace({ beta = false }: { beta?: boolean }) {
   // A flagged edit not yet kept says its place among the ones still to check, as a call does.
   const flaggedRows = useMemo(() => editsByRow.filter(row => row.some(waitingEdit)), [editsByRow, reviewed, revisingEdit]); // eslint-disable-line react-hooks/exhaustive-deps
   const waitingPassForYouEdits = passIsFocus ? passForYouItems.filter((item): item is Extract<PassForYouItem<Call, ThreadEdit>, { kind: "edit" }> => item.kind === "edit" && item.waiting) : [];
+  // The three-column layout's Needs review holds every request's rows, and ↑ ↓ step through them all: there the place
+  // and the total are the column's own, so the card and the column's count agree. The two-column layout's are the request's.
+  const railWaits = beta ? railView.sections.you.filter(row => row.countsAsNeed) : undefined;
   const editPlace = reviewingEdit && waitingEdit(reviewingEdit)
-    ? (passIsFocus ? waitingPassForYouEdits.findIndex(item => matchesEdit(item.edit, reviewingEdit)) : flaggedRows.indexOf(editsByRow[shownRow]!))
+    ? (railWaits ? railWaits.findIndex(row => row.key === openRailRow?.key)
+      : passIsFocus ? waitingPassForYouEdits.findIndex(item => matchesEdit(item.edit, reviewingEdit)) : flaggedRows.indexOf(editsByRow[shownRow]!))
     : -1;
+  const flaggedCount = railWaits ? railWaits.length : passIsFocus ? waitingPassForYouEdits.length : flaggedRows.length;
   const closeEdit = () => { player.pause(); threadTimeline.clear(); if (beta) setFocus(undefined); };
   // Every row of a request's lists is under exactly one tab (`rowPlace`), and the stops below are those rows as ↑ ↓
   // and Keep go through them: the chat draws its tabs by the same rule, so both agree on a tab's rows. A request that
@@ -2613,7 +2619,7 @@ export function Workspace({ beta = false }: { beta?: boolean }) {
     ? <RejectedEditCard edit={reviewingEdit} /> : undefined;
   const editCard = reviewingEdit && !reviewingEdit.rejected && shownChange && focusThread && !editSentBack
     ? <AppliedEditCard projectId={current.id} focusThread={focusThread} reviewingEdit={reviewingEdit}
-        editPlace={editPlace} flaggedCount={passIsFocus ? waitingPassForYouEdits.length : flaggedRows.length} editDid={editDid} selectedMoment={threadTimeline.selectedMoment}
+        editPlace={editPlace} flaggedCount={flaggedCount} editDid={editDid} selectedMoment={threadTimeline.selectedMoment}
         shownKind={shownKind} shownMarker={shownMarker} reviewRange={reviewRange} onPlayCheck={playCheck} visiting={visiting}
         beforeCut={beforeCut} cutBeforeTimeline={cutBefore.timeline} cutBeforeError={cutBefore.error} onRetryCutBefore={cutBefore.retry}
         media={media} removedLength={removedLength} otherCuts={otherCuts} scriptKey={scriptKey} scriptOpen={scriptOpen}
@@ -3202,6 +3208,16 @@ export function Workspace({ beta = false }: { beta?: boolean }) {
     return () => showingWorkingCut(false);
   }, [onWorkingClock]);
   const playerVersion = previewVersion ?? timeline?.version ?? head ?? undefined;
+  const marksVersion = source ? undefined : playerVersion;
+  const marksMediaId = source?.id;
+  useEffect(() => startEditorMarksSync(current.id), [current.id]);
+  useEffect(() => {
+    setEditorMarksTarget(current.id, {
+      ...(marksVersion ? { version: marksVersion } : {}),
+      ...(marksMediaId ? { mediaId: marksMediaId } : {}),
+    });
+    return () => setEditorMarksTarget(current.id, undefined);
+  }, [current.id, marksVersion, marksMediaId]);
   const seekFromMessage = useRef<((time: number) => void) | null>(null);
   const previewTimeline = appliedCut ? beforeTimeline : callView ? callView.timeline : pinnedCallVersion ? callTimeline : draft;
   const messageTimeline = previewVersion ? previewTimeline : timeline?.version === head ? timeline : undefined;

@@ -48,6 +48,7 @@ import { registerTimelineTools } from "./timeline-tools.js";
 import {
   describeError,
   errorResult,
+  errorText,
   json,
   MediaPreparing,
   text,
@@ -215,8 +216,8 @@ export function createScarletMcpServer(workspace: ScarletClient, ctx: ScarletMcp
         : ctx.task?.kind === "batch_summary"
         ? "Reply with one short plain-English title summarizing the batch of edits in your prompt. Call no tools."
         : allowProjectSwitch
-        ? "Scarlet exposes project context and editing operations as tools; an empty MCP resource list is normal. project_get returns the current edit and refreshes to the latest project when following latest. Use project_list to see all projects and project_select to switch projects or follow the latest project. Transcript and waveform tools prepare missing data on demand."
-        : "Scarlet exposes project context and editing operations as tools; an empty MCP resource list is normal. project_get returns the current edit and the editor’s selection. Transcript and waveform tools prepare missing data on demand.",
+        ? "Scarlet exposes project context and editing operations as tools; an empty MCP resource list is normal. project_get returns the current edit, active editor marks (markedFrame, editorPosition, selectedRange), and refreshes to the latest project when following latest. Use project_list to see all projects and project_select to switch projects or follow the latest project. Transcript and waveform tools prepare missing data on demand."
+        : "Scarlet exposes project context and editing operations as tools; an empty MCP resource list is normal. project_get returns the current edit, the editor’s selection, and any active markedFrame, editorPosition, and selectedRange. Transcript and waveform tools prepare missing data on demand.",
     },
   );
   let diagnosticSessionClosed = false;
@@ -545,6 +546,34 @@ export function createScarletMcpServer(workspace: ScarletClient, ctx: ScarletMcp
       .finally(() => { resolvingSession = undefined; });
   }
 
+  /**
+   * Following latest, a tool that changes something first makes sure the project it would change is still the latest:
+   * the editor may have made another since this session last looked, and a change there would land in the wrong video.
+   * It lists the projects at most this often, and holds the call, with what to do, while a newer one is there.
+   * `project_get` (follow the newer one) and `project_select` (stay on this one) both settle it. Reads are never held.
+   */
+  const LATEST_CHECK_MS = 3000;
+  let latestCheck: { at: number; projectId: string; held?: (toolName: string) => string } | undefined;
+  async function heldForNewerProject(sess: ProjectSession, toolName: string): Promise<string | undefined> {
+    if (!latestCheck || latestCheck.projectId !== sess.projectId || Math.abs(Date.now() - latestCheck.at) >= LATEST_CHECK_MS) {
+      const epoch = selectionEpoch;
+      const { projects } = await workspace.projects();
+      // The model chose a project while this one was being listed: its choice stands.
+      if (!followLatest || epoch !== selectionEpoch || activeSession !== sess) return undefined;
+      const latest = pickLatestProject(projects);
+      const mounted = `"${projects.find(project => project.id === sess.projectId)?.name ?? sess.projectId}"`;
+      latestCheck = {
+        at: Date.now(),
+        projectId: sess.projectId,
+        ...(latest && latest.id !== sess.projectId && {
+          held: name => `Nothing was changed: ${name} was about to change ${mounted} (${sess.projectId}), but "${latest.name}" (${latest.id}) is now the latest project. `
+            + `Call project_get to follow "${latest.name}", or project_select with projectId "${sess.projectId}" to stay on ${mounted}, then call ${name} again.`,
+        }),
+      };
+    }
+    return latestCheck.held?.(toolName);
+  }
+
   if (allowProjectSwitch) {
     const listShape = unsharedShape({
       includeArchived: z.boolean().optional().describe("Include archived projects (default false)"),
@@ -682,7 +711,12 @@ export function createScarletMcpServer(workspace: ScarletClient, ctx: ScarletMcp
             }
             return res;
           }
-          const sess = await ensureActiveSession();
+          let sess = await ensureActiveSession();
+          if (followLatest && !toolAnnotations(def.name).readOnlyHint) {
+            const held = await heldForNewerProject(sess, def.name);
+            if (held) return errorText(held);
+            sess = await ensureActiveSession();
+          }
           return await sess.handlers.get(def.name)!(args);
         } catch (err) {
           return errorResult(err);
